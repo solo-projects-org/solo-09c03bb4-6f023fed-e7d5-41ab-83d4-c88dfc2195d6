@@ -78,6 +78,65 @@ def cmd_publish(json_path: str, baseline_month: str | None, note: str) -> None:
         conn.close()
 
 
+def _load_batches(json_path: str) -> list[dict]:
+    with open(json_path, encoding="utf-8") as fh:
+        payload = json.load(fh)
+    if isinstance(payload, dict) and "batches" in payload:
+        payload = payload["batches"]
+    if not isinstance(payload, list):
+        raise ValidationError("批次明细必须是 JSON 数组")
+    return payload
+
+
+def cmd_take_over(line_code: str, month: str, model: str, json_path: str, note: str) -> None:
+    batches = _load_batches(json_path)
+    conn = connect()
+    try:
+        vid = services.take_over_report(conn, line_code, month, model, batches, note=note)
+        print(
+            f"take-over published as version v{vid}: {line_code} {month} {model} "
+            f"now managed by {len(batches)} inspection batches"
+        )
+    finally:
+        conn.close()
+
+
+def cmd_correct_batches(line_code: str, month: str, model: str, json_path: str, note: str) -> None:
+    batches = _load_batches(json_path)
+    conn = connect()
+    try:
+        vid = services.correct_batches(conn, line_code, month, model, batches, note=note)
+        print(
+            f"batch correction published as version v{vid}: {line_code} {month} {model} "
+            f"upserted {len(batches)} batches"
+        )
+    finally:
+        conn.close()
+
+
+def cmd_list_ledger(line_code: str | None, month: str | None, model: str | None) -> None:
+    conn = connect()
+    try:
+        if line_code and month and model:
+            rows = services.list_batches(conn, line_code, month, model)
+            if not rows:
+                print(f"(no ledger batches for {line_code} {month} {model})")
+            for r in rows:
+                print(f"{r['batch_no']}\tinspected={r['inspected']}\tqualified={r['qualified']}")
+            return
+        rows = services.list_takeovers(conn)
+        if not rows:
+            print("(no taken-over reports)")
+        for r in rows:
+            print(
+                f"{r['line_code']} {r['month']} {r['model']}\t"
+                f"batches={r['batch_count']}\tinspected={r['inspected']}\t"
+                f"qualified={r['qualified']}\ttaken_over_at={r['taken_over_at']}"
+            )
+    finally:
+        conn.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if not argv:
@@ -97,12 +156,35 @@ def main(argv: list[str] | None = None) -> int:
             parser.add_argument("--note", default="CLI 发布")
             args = parser.parse_args(argv[1:])
             cmd_publish(args.json_path, args.baseline_month, args.note)
+        elif cmd in ("take-over", "correct-batches"):
+            import argparse
+            parser = argparse.ArgumentParser(prog=f"python -m app.cli {cmd}")
+            parser.add_argument("line_code", choices=list(services.LINE_CODES))
+            parser.add_argument("month")
+            parser.add_argument("model")
+            parser.add_argument("json_path", help="批次明细 JSON 数组文件")
+            parser.add_argument("--note", default="")
+            args = parser.parse_args(argv[1:])
+            if cmd == "take-over":
+                cmd_take_over(args.line_code, args.month, args.model,
+                              args.json_path, args.note)
+            else:
+                cmd_correct_batches(args.line_code, args.month, args.model,
+                                    args.json_path, args.note)
+        elif cmd == "ledger":
+            import argparse
+            parser = argparse.ArgumentParser(prog="python -m app.cli ledger")
+            parser.add_argument("--line", dest="line_code", default=None)
+            parser.add_argument("--month", default=None)
+            parser.add_argument("--model", default=None)
+            args = parser.parse_args(argv[1:])
+            cmd_list_ledger(args.line_code, args.month, args.model)
         else:
             print(f"unknown command: {cmd}")
             return 1
     except (ValidationError, FileNotFoundError, json.JSONDecodeError) as exc:
         # 校验/输入错误：事务已回滚，以非零码退出，不打印堆栈
-        print(f"发布失败，已回滚，沿用原数据和结果: {exc}")
+        print(f"操作失败，已回滚，沿用原数据和结果: {exc}")
         return 1
     return 0
 

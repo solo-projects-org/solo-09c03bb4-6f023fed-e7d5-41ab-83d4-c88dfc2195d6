@@ -72,6 +72,105 @@ def create_app() -> Flask:
         finally:
             conn.close()
 
+    @app.get("/takeovers")
+    def takeovers_page():
+        """底账接管入口：选择报数、粘贴批次明细发起接管；已接管报数可按批号更正。"""
+        conn = _conn()
+        try:
+            sel_line = (request.args.get("line_code") or "").strip() or None
+            sel_month = (request.args.get("month") or "").strip() or None
+            sel_model = (request.args.get("model") or "").strip() or None
+
+            rows = services.list_raw_reports(conn)
+            months = services.distinct_months(conn)
+            lines = list(services.LINE_CODES)
+            models = sorted({r["model"] for r in rows})
+            takeovers = services.list_takeovers(conn)
+
+            ledger: list = []
+            takeover = None
+            if sel_line and sel_month and sel_model:
+                takeover = services.get_takeover(conn, sel_line, sel_month, sel_model)
+                if takeover is not None:
+                    ledger = services.list_batches(conn, sel_line, sel_month, sel_model)
+
+            return render_template(
+                "takeovers.html",
+                rows=rows, months=months, lines=lines, models=models,
+                takeovers=takeovers, ledger=ledger, takeover=takeover,
+                sel_line=sel_line, sel_month=sel_month, sel_model=sel_model,
+            )
+        finally:
+            conn.close()
+
+    @app.post("/takeovers")
+    def take_over_form():
+        line_code = (request.form.get("line_code") or "").strip()
+        month = (request.form.get("month") or "").strip()
+        model = (request.form.get("model") or "").strip()
+        note = request.form.get("note", "").strip()
+        raw_text = request.form.get("batches", "").strip()
+        try:
+            batches = json.loads(raw_text) if raw_text else []
+            if not isinstance(batches, list):
+                raise ValidationError("批次明细必须是 JSON 数组")
+        except json.JSONDecodeError as exc:
+            flash(f"批次明细不是合法 JSON：{exc}", "error")
+            return redirect(url_for("takeovers_page"))
+
+        conn = _conn()
+        try:
+            vid = services.take_over_report(
+                conn, line_code, month, model, batches,
+                note=note or "网页表单接管",
+            )
+            flash(
+                f"接管成功：{line_code} 线 {month} {model} 已由 {len(batches)} 个批次底账接管，"
+                f"底账、报数与良率结果已在版本 v{vid} 一起生效", "ok",
+            )
+        except ValidationError as exc:
+            flash(f"接管失败，已回滚，沿用原数据和结果：{exc}", "error")
+        finally:
+            conn.close()
+        return redirect(url_for(
+            "takeovers_page", line_code=line_code, month=month, model=model,
+        ))
+
+    @app.post("/batches")
+    def correct_batches_form():
+        line_code = (request.form.get("line_code") or "").strip()
+        month = (request.form.get("month") or "").strip()
+        model = (request.form.get("model") or "").strip()
+        note = request.form.get("note", "").strip()
+        raw_text = request.form.get("batches", "").strip()
+        try:
+            batches = json.loads(raw_text) if raw_text else []
+            if not isinstance(batches, list):
+                raise ValidationError("批次明细必须是 JSON 数组")
+        except json.JSONDecodeError as exc:
+            flash(f"批次明细不是合法 JSON：{exc}", "error")
+            return redirect(url_for(
+                "takeovers_page", line_code=line_code, month=month, model=model,
+            ))
+
+        conn = _conn()
+        try:
+            vid = services.correct_batches(
+                conn, line_code, month, model, batches,
+                note=note or "网页表单批次更正",
+            )
+            flash(
+                f"批次更正成功：按批号 upsert {len(batches)} 个批次，未改批次照常计入，"
+                f"报数汇总与良率结果已在版本 v{vid} 一起生效", "ok",
+            )
+        except ValidationError as exc:
+            flash(f"批次更正失败，已回滚，沿用原数据和结果：{exc}", "error")
+        finally:
+            conn.close()
+        return redirect(url_for(
+            "takeovers_page", line_code=line_code, month=month, model=model,
+        ))
+
     @app.post("/publish")
     def publish_form():
         """网页表单发布：records 为 JSON 文本，支持批量更正。"""
@@ -187,6 +286,98 @@ def create_app() -> Flask:
         finally:
             conn.close()
         return jsonify(version_id=vid, corrected_count=len(records)), 201
+
+    @app.get("/api/takeovers")
+    def api_takeovers():
+        conn = _conn()
+        try:
+            return jsonify(takeovers=[dict(r) for r in services.list_takeovers(conn)])
+        finally:
+            conn.close()
+
+    @app.get("/api/batches")
+    def api_batches():
+        line_code = (request.args.get("line_code") or "").strip()
+        month = (request.args.get("month") or "").strip()
+        model = (request.args.get("model") or "").strip()
+        conn = _conn()
+        try:
+            if not line_code or not month or not model:
+                return jsonify(error="line_code、month、model 均为必填查询参数"), 400
+            if services.get_takeover(conn, line_code, month, model) is None:
+                return jsonify(
+                    error=f"报数 {line_code} {month} {model} 尚未接管，无底账"
+                ), 404
+            rows = services.list_batches(conn, line_code, month, model)
+            total_i = sum(r["inspected"] for r in rows)
+            total_q = sum(r["qualified"] for r in rows)
+            return jsonify(
+                line_code=line_code, month=month, model=model,
+                batch_count=len(rows),
+                total_inspected=total_i, total_qualified=total_q,
+                batches=[dict(r) for r in rows],
+            )
+        finally:
+            conn.close()
+
+    def _parse_takeover_payload(payload: Any) -> tuple[str, str, str, list, str]:
+        if not isinstance(payload, dict):
+            raise ValidationError("请求体必须是 JSON 对象")
+        line_code = str(payload.get("line_code", "")).strip()
+        month = str(payload.get("month", "")).strip()
+        model = str(payload.get("model", "")).strip()
+        batches = payload.get("batches", [])
+        if not isinstance(batches, list):
+            raise ValidationError("batches 必须是数组")
+        note = str(payload.get("note", ""))
+        return line_code, month, model, batches, note
+
+    @app.post("/api/takeovers")
+    def api_take_over():
+        payload: Any = request.get_json(silent=True)
+        try:
+            line_code, month, model, batches, note = _parse_takeover_payload(payload)
+        except ValidationError as exc:
+            return jsonify(error=str(exc)), 400
+        conn = _conn()
+        try:
+            vid = services.take_over_report(
+                conn, line_code, month, model, batches, note=note or "API 接管",
+            )
+        except ValidationError as exc:
+            return jsonify(
+                error=str(exc), rolled_back=True,
+                current_version_id=services.current_version_id(conn),
+            ), 400
+        finally:
+            conn.close()
+        return jsonify(
+            version_id=vid,
+            taken_over={"line_code": line_code, "month": month, "model": model},
+            batch_count=len(batches),
+        ), 201
+
+    @app.post("/api/batches")
+    def api_correct_batches():
+        payload: Any = request.get_json(silent=True)
+        try:
+            line_code, month, model, batches, note = _parse_takeover_payload(payload)
+        except ValidationError as exc:
+            return jsonify(error=str(exc)), 400
+        conn = _conn()
+        try:
+            vid = services.correct_batches(
+                conn, line_code, month, model, batches,
+                note=note or "API 批次更正",
+            )
+        except ValidationError as exc:
+            return jsonify(
+                error=str(exc), rolled_back=True,
+                current_version_id=services.current_version_id(conn),
+            ), 400
+        finally:
+            conn.close()
+        return jsonify(version_id=vid, upserted_count=len(batches)), 201
 
     @app.errorhandler(404)
     def not_found(_err):

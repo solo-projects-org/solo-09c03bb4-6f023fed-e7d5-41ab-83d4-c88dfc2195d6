@@ -104,6 +104,38 @@ CREATE TABLE IF NOT EXISTS result_model_details (
 
 CREATE INDEX IF NOT EXISTS idx_reports_month ON reports(month);
 CREATE INDEX IF NOT EXISTS idx_details_version ON result_model_details(version_id);
+
+-- 报数接管登记：一条报数（产线 x 月份 x 型号）被检验批次底账接管后，
+-- 其汇总数只能由底账批次驱动，普通网页/API/CLI 更正一律整批退回。
+CREATE TABLE IF NOT EXISTS report_takeovers (
+    line_code       TEXT NOT NULL,
+    month           TEXT NOT NULL,
+    model           TEXT NOT NULL,
+    taken_over_at   TEXT NOT NULL DEFAULT (datetime('now')),
+    takeover_note   TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (line_code, month, model),
+    FOREIGN KEY (line_code, month, model)
+        REFERENCES reports(line_code, month, model)
+);
+
+-- 检验批次底账：批号在同一条报数（产线 x 月份 x 型号）内唯一。
+-- 接管后按批号 upsert 补录/更正；报数汇总由全部批次的检验/合格合计派生。
+CREATE TABLE IF NOT EXISTS inspection_batches (
+    batch_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    line_code       TEXT NOT NULL,
+    month           TEXT NOT NULL,
+    model           TEXT NOT NULL,
+    batch_no        TEXT NOT NULL,
+    inspected       INTEGER NOT NULL CHECK (inspected >= 0),
+    qualified       INTEGER NOT NULL CHECK (qualified >= 0 AND qualified <= inspected),
+    updated_at      TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (line_code, month, model, batch_no),
+    FOREIGN KEY (line_code, month, model)
+        REFERENCES report_takeovers(line_code, month, model)
+);
+
+CREATE INDEX IF NOT EXISTS idx_batches_report
+    ON inspection_batches(line_code, month, model);
 """
 
 _write_lock = threading.RLock()

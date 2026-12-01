@@ -1,0 +1,179 @@
+{% extends "base.html" %}
+{% block title %}检验批次底账接管{% endblock %}
+{% block content %}
+
+{% set target = rows | selectattr("line_code", "equalto", sel_line)
+                    | selectattr("month", "equalto", sel_month)
+                    | selectattr("model", "equalto", sel_model) | list %}
+
+<section class="card">
+  <h2>底账接管 / 按批号更正</h2>
+  <p class="hint">
+    先填汇总数、后补齐检验批次底账的报数，可在此发起<strong>接管</strong>：
+    选定一条 产线+月份+型号 的报数，粘贴含 <code>batch_no</code>（批号）、
+    <code>inspected</code>（检验数）、<code>qualified</code>（合格数）的 JSON 明细，
+    批号在该报数内唯一。<br>
+    首次接管时，明细两项合计必须与<strong>生效中该报数</strong>的检验/合格计数完全相等，
+    否则整批退回、沿用原数据。接管后只能按批号补录/更正，未改批次照常计入；
+    底账、报数与良率结果在同一事务内一起生效，失败整体回滚。
+  </p>
+
+  <form method="get" action="{{ url_for('takeovers_page') }}" class="inline">
+    <label>产线
+      <select name="line_code">
+        <option value="">请选择</option>
+        {% for l in lines %}
+          <option value="{{ l }}" {% if l == sel_line %}selected{% endif %}>{{ l }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>月份
+      <select name="month">
+        <option value="">请选择</option>
+        {% for m in months %}
+          <option value="{{ m }}" {% if m == sel_month %}selected{% endif %}>{{ m }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>型号
+      <select name="model">
+        <option value="">请选择</option>
+        {% for mdl in models %}
+          <option value="{{ mdl }}" {% if mdl == sel_model %}selected{% endif %}>{{ mdl }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <button type="submit">查看该报数</button>
+  </form>
+
+  {% if sel_line and sel_month and sel_model %}
+    {% if target %}
+      {% set r = target[0] %}
+      <h3>目标报数：{{ r.line_code }} 线 · {{ r.month }} · {{ r.model }}</h3>
+      <table class="meta">
+        <tr><th>生效中检验数</th><td class="num">{{ r.inspected }}</td></tr>
+        <tr><th>生效中合格数</th><td class="num">{{ r.qualified }}</td></tr>
+        <tr><th>接管状态</th><td>
+          {% if r.taken_over %}<span class="badge ok">已由底账接管</span>
+          {% else %}<span class="badge bad">未接管（仅汇总报数）</span>{% endif %}
+        </td></tr>
+      </table>
+
+      {% if takeover %}
+        <p class="hint">
+          接管时间 {{ takeover.taken_over_at }}。按批号提交 JSON 即可补录新批次或更正已有批次
+          （同批号覆盖，未提交的批次照常计入）。
+        </p>
+        <form method="post" action="{{ url_for('correct_batches_form') }}">
+          <input type="hidden" name="line_code" value="{{ r.line_code }}">
+          <input type="hidden" name="month" value="{{ r.month }}">
+          <input type="hidden" name="model" value="{{ r.model }}">
+          <label>更正/补录说明（可选）
+            <input type="text" name="note" placeholder="例如：批号 B2 合格数更正">
+          </label>
+          <label>批次明细 JSON 数组（按批号 upsert）
+            <textarea name="batches" rows="8" spellcheck="false">[
+  {"batch_no": "B1", "inspected": 50, "qualified": 48}
+]</textarea>
+          </label>
+          <button type="submit">按批号补录/更正并发布新版本</button>
+        </form>
+
+        <h3>当前底账批次（{{ ledger | length }} 个）</h3>
+        <table>
+          <thead><tr><th>批号</th><th>检验数</th><th>合格数</th><th>最近更新</th></tr></thead>
+          <tbody>
+          {% for b in ledger %}
+            <tr>
+              <td>{{ b.batch_no }}</td>
+              <td class="num">{{ b.inspected }}</td>
+              <td class="num">{{ b.qualified }}</td>
+              <td>{{ b.updated_at }}</td>
+            </tr>
+          {% else %}
+            <tr><td colspan="4" class="empty">暂无批次</td></tr>
+          {% endfor %}
+          {% if ledger %}
+            <tr class="incl">
+              <td><strong>合计（= 报数汇总）</strong></td>
+              <td class="num"><strong>{{ ledger | sum(attribute='inspected') }}</strong></td>
+              <td class="num"><strong>{{ ledger | sum(attribute='qualified') }}</strong></td>
+              <td></td>
+            </tr>
+          {% endif %}
+          </tbody>
+        </table>
+      {% else %}
+        <form method="post" action="{{ url_for('take_over_form') }}">
+          <input type="hidden" name="line_code" value="{{ r.line_code }}">
+          <input type="hidden" name="month" value="{{ r.month }}">
+          <input type="hidden" name="model" value="{{ r.model }}">
+          <label>接管说明（可选）
+            <input type="text" name="note" placeholder="例如：补齐 3 月 M3 检验批次底账">
+          </label>
+          <label>批次明细 JSON 数组（两项合计须等于 检验 {{ r.inspected }} / 合格 {{ r.qualified }}）
+            <textarea name="batches" rows="10" spellcheck="false">[
+  {"batch_no": "B1", "inspected": 50, "qualified": 48},
+  {"batch_no": "B2", "inspected": 50, "qualified": 47}
+]</textarea>
+          </label>
+          <button type="submit">校验合计并接管（原子发布新版本）</button>
+        </form>
+      {% endif %}
+    {% else %}
+      <p class="warn">未找到该报数，请重新选择（报数需先在「批量更正并发布」中存在）。</p>
+    {% endif %}
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>已接管报数</h2>
+  <table>
+    <thead>
+      <tr><th>月份</th><th>产线</th><th>型号</th><th>批次数</th>
+          <th>检验合计</th><th>合格合计</th><th>接管时间</th><th>操作</th></tr>
+    </thead>
+    <tbody>
+    {% for t in takeovers %}
+      <tr>
+        <td>{{ t.month }}</td>
+        <td>{{ t.line_code }}</td>
+        <td>{{ t.model }}</td>
+        <td class="num">{{ t.batch_count }}</td>
+        <td class="num">{{ t.inspected }}</td>
+        <td class="num">{{ t.qualified }}</td>
+        <td>{{ t.taken_over_at }}</td>
+        <td><a href="{{ url_for('takeovers_page', line_code=t.line_code,
+                                month=t.month, model=t.model) }}">查看底账 / 更正</a></td>
+      </tr>
+    {% else %}
+      <tr><td colspan="8" class="empty">暂无已接管报数</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="card">
+  <h2>全部报数与接管状态</h2>
+  <table>
+    <thead><tr><th>月份</th><th>产线</th><th>型号</th><th>检验数</th>
+                <th>合格数</th><th>状态</th><th>操作</th></tr></thead>
+    <tbody>
+    {% for r in rows %}
+      <tr>
+        <td>{{ r.month }}</td>
+        <td>{{ r.line_code }}</td>
+        <td>{{ r.model }}</td>
+        <td class="num">{{ r.inspected }}</td>
+        <td class="num">{{ r.qualified }}</td>
+        <td>{% if r.taken_over %}<span class="badge ok">已接管</span>
+            {% else %}<span class="badge">未接管</span>{% endif %}</td>
+        <td><a href="{{ url_for('takeovers_page', line_code=r.line_code,
+                                month=r.month, model=r.model) }}">
+          {% if r.taken_over %}底账更正{% else %}发起接管{% endif %}</a></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endblock %}

@@ -6,7 +6,10 @@
   <p class="hint">
     提交后在<strong>同一个事务</strong>内完成：报数 upsert（按 产线+月份+型号 覆盖）→ 全量重算 →
     新版本发布。任一条记录非法则整体回滚，沿用原数据与原结果。基准月换报后重发，
-    所有已发布月份都会按新权重重算。
+    所有已发布月份都会按新权重重算。<br>
+    <strong>注意：</strong>已被检验批次底账接管的报数不能在此直接更正——只要批次中涉及任一
+    已接管报数，本次发布将整批退回；请到
+    <a href="{{ url_for('takeovers_page') }}">底账接管页</a>按批号补录/更正。
   </p>
   <form method="post" action="{{ url_for('publish_form') }}">
     <label>基准月（YYYY-MM；仅在需要变更时填写，留空沿用当前{% if baseline %}：{{ baseline }}{% endif %}）
@@ -37,7 +40,8 @@
     </label>
   </form>
   <table>
-    <thead><tr><th>月份</th><th>产线</th><th>型号</th><th>检验数</th><th>合格数</th><th>最近更新</th></tr></thead>
+    <thead><tr><th>月份</th><th>产线</th><th>型号</th><th>检验数</th><th>合格数</th>
+                <th>状态</th><th>最近更新</th></tr></thead>
     <tbody>
     {% for r in rows %}
       <tr>
@@ -46,10 +50,21 @@
         <td>{{ r.model }}</td>
         <td class="num">{{ r.inspected }}</td>
         <td class="num">{{ r.qualified }}</td>
+        <td>
+          {% if r.taken_over %}
+            <span class="badge ok">已接管 · </span>
+            <a href="{{ url_for('takeovers_page', line_code=r.line_code,
+                                month=r.month, model=r.model) }}">底账更正</a>
+          {% else %}
+            <span class="badge">未接管</span>
+            <a href="{{ url_for('takeovers_page', line_code=r.line_code,
+                                month=r.month, model=r.model) }}">发起接管</a>
+          {% endif %}
+        </td>
         <td>{{ r.updated_at }}</td>
       </tr>
     {% else %}
-      <tr><td colspan="6" class="empty">暂无报数</td></tr>
+      <tr><td colspan="7" class="empty">暂无报数</td></tr>
     {% endfor %}
     </tbody>
   </table>
